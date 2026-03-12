@@ -1,0 +1,123 @@
+name: Pipeline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install package in editable mode
+        run: pip install -e .
+
+      - name: Verify imports
+        run: |
+          python - <<'EOF'
+          import pipeline
+          from pipeline.utils import ensure_dir, elapsed_str, check_command
+          from pipeline.extract_frames import extract_frames
+          from pipeline.select_frames import select_frames, compute_sharpness
+          from pipeline.run_colmap import ColmapRunner, ColmapError
+          from pipeline.dense_reconstruct import get_sparse_pointcloud_path
+          from pipeline.pointcloud import process_pointcloud, get_pointcloud_stats
+          from pipeline.exporters import PLYExporter, SOGExporter, SSOGExporter, LCCExporter
+          from config import PipelineConfig
+          print("All imports OK")
+          EOF
+
+      - name: Run frame extraction test with synthetic video
+        run: |
+          python - <<'EOF'
+          import subprocess, tempfile, pathlib
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmpdir = pathlib.Path(tmpdir)
+              video = tmpdir / "test.mp4"
+              frames_dir = tmpdir / "frames"
+
+              # Create a 3-second synthetic colour-cycling video at 10 fps
+              ret = subprocess.run([
+                  "ffmpeg", "-y",
+                  "-f", "lavfi",
+                  "-i", "color=c=blue:size=320x240:rate=10:duration=3",
+                  "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                  str(video),
+              ], capture_output=True, text=True)
+              assert ret.returncode == 0, ret.stderr
+
+              from pipeline.extract_frames import extract_frames
+              frames = extract_frames(video, frames_dir, fps=2, max_frames=10)
+              print(f"Extracted {len(frames)} frames")
+              assert len(frames) > 0, "Expected at least one frame"
+              assert len(frames) <= 10, "Should not exceed max_frames"
+          print("Frame extraction test PASSED")
+          EOF
+
+      - name: Run frame selection test with synthetic images
+        run: |
+          python - <<'EOF'
+          import tempfile, pathlib
+          import numpy as np
+          import cv2
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmpdir = pathlib.Path(tmpdir)
+
+              frames = []
+              for i in range(6):
+                  p = tmpdir / f"frame_{i:06d}.jpg"
+                  # Create a checkerboard-like image so it has measurable sharpness
+                  img = np.zeros((64, 64, 3), dtype=np.uint8)
+                  img[::4, ::4] = [200, 100, 50]
+                  img[2::4, 2::4] = [50, 200, 100]
+                  # Vary brightness slightly to avoid duplicate detection
+                  img = np.clip(img.astype(int) + i * 10, 0, 255).astype(np.uint8)
+                  cv2.imwrite(str(p), img)
+                  frames.append(p)
+
+              from pipeline.select_frames import select_frames
+              selected = select_frames(frames, min_sharpness=1.0, duplicate_threshold=0.999)
+              print(f"Selected {len(selected)} / {len(frames)} frames")
+              assert len(selected) > 0, "At least one frame should be selected"
+
+          print("Frame selection test PASSED")
+          EOF
+
+      - name: Run unit tests
+        run: |
+          python -m pytest tests/ -v --tb=short
+
+      - name: Test CLI help
+        run: python main.py --help

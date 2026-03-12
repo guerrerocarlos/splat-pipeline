@@ -1,0 +1,13 @@
+fps: 2
+max_frames: 300
+resize_max_width: 1920
+min_sharpness: 100.0
+duplicate_threshold: 0.95
+colmap_mode: sequential
+dense: false
+use_gpu: false
+debug: false
+outlier_removal: true
+voxel_size: 0.01
+formats:
+  - ply
